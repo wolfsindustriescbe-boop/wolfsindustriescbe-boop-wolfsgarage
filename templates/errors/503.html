@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}Service Temporarily Unavailable | Wolfs Industries{% endblock %}
+
+{% block content %}
+<section class="section">
+    <div class="empty-state">
+        <h1>503</h1>
+        <h2>Service Temporarily Unavailable</h2>
+        <p>{{ message|default("This feature is temporarily unavailable because the database is currently offline.") }}</p>
+        <a href="{{ url_for('home') }}" class="shop-btn">Go Home</a>
+    </div>
+</section>
+{% endblock %}

@@ -12,7 +12,13 @@ from werkzeug.security import (
     check_password_hash,
     generate_password_hash,
 )
-from database import db
+from database import (
+    DB_UNAVAILABLE_MESSAGE,
+    db,
+    mark_db_unavailable,
+    safe_rollback,
+)
+from sqlalchemy.exc import SQLAlchemyError
 from models.admin import Admin
 from config import Config
 
@@ -66,8 +72,14 @@ def login():
             flash("Login Successful", "success")
             return redirect(url_for("admin_dashboard"))
 
+        except SQLAlchemyError:
+            mark_db_unavailable()
+            safe_rollback()
+            logger.exception("Admin auth database error")
+            flash(DB_UNAVAILABLE_MESSAGE, "warning")
+            return redirect(request.url)
         except Exception:
-            db.session.rollback()
+            safe_rollback()
             logger.exception("Admin login failed")
             flash("Something went wrong.", "danger")
             return redirect(url_for("admin_auth.login"))
@@ -134,8 +146,14 @@ def reset_password():
 
             return redirect(url_for("admin_auth.login"))
 
+        except SQLAlchemyError:
+            mark_db_unavailable()
+            safe_rollback()
+            logger.exception("Admin auth database error")
+            flash(DB_UNAVAILABLE_MESSAGE, "warning")
+            return redirect(request.url)
         except Exception:
-            db.session.rollback()
+            safe_rollback()
             logger.exception("Password reset failed")
             flash("Unable to reset password.", "danger")
             return redirect(url_for("admin_auth.reset_password"))

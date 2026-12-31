@@ -21,7 +21,7 @@ def _database_uri():
     if all([db_user, db_host, db_name]):
         return f"postgresql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}"
 
-    return "sqlite:///wolfs_garage.db"
+    return None
 
 
 class Config:
@@ -33,15 +33,18 @@ class Config:
     PREFERRED_URL_SCHEME = "https"
 
     # ==========================
-    # Database
+    # Database (Optional)
     # ==========================
-    SQLALCHEMY_DATABASE_URI = _database_uri()
+    _db_uri = _database_uri()
+    SQLALCHEMY_DATABASE_URI = _db_uri
+    DATABASE_CONFIGURED = bool(_db_uri)
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     # Optional SQLAlchemy engine settings
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
         "pool_recycle": 300,
+        "connect_args": {"connect_timeout": 5} if _db_uri and _db_uri.startswith("postgresql") else {},
     }
 
     # ==========================

@@ -22,14 +22,22 @@ from flask import (
 from flask_migrate import Migrate
 from flask_session import Session
 from sqlalchemy import asc, desc, func, or_, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import joinedload, selectinload
 from werkzeug.security import generate_password_hash
 from werkzeug.exceptions import NotFound
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
-from database import db
+from database import (
+    DB_UNAVAILABLE_MESSAGE,
+    db,
+    get_db_status,
+    is_db_available,
+    is_db_configured,
+    mark_db_unavailable,
+    safe_rollback,
+)
 from routes.auth import auth_bp, init_oauth
 from routes.admin_auth import admin_auth_bp
 from services.admin_panel import (
@@ -98,8 +106,15 @@ logging.basicConfig(
 # Initialize Extensions
 # =====================================================
 
-db.init_app(app)
-migrate = Migrate(app, db)
+if app.config.get("SQLALCHEMY_DATABASE_URI"):
+    db.init_app(app)
+    migrate = Migrate(app, db)
+else:
+    migrate = None
+    logging.warning(
+        "DATABASE_URL is not configured. Starting Wolfs Industries without PostgreSQL; "
+        "database-dependent features are temporarily disabled."
+    )
 
 
 # =====================================================
@@ -1091,6 +1106,81 @@ def inject_upload_helpers():
     }
 
 
+PUBLIC_NON_DB_ENDPOINTS = {
+    "static",
+    "favicon",
+    "uploaded_file",
+    "robots",
+    "sitemap",
+    "health",
+    "index",
+    "home",
+    "customer_logout",
+    "auth.login",
+    "auth.logout",
+    "admin_auth.logout",
+}
+
+AUTH_FORM_GET_ENDPOINTS = {
+    "customer_login",
+    "customer_signup",
+    "admin_auth.login",
+    "admin_auth.forgot_password",
+    "admin_auth.reset_password",
+}
+
+JSON_DB_ENDPOINTS = {
+    "cashfree_create_session",
+    "cashfree_webhook",
+}
+
+
+def db_unavailable_response(status_code=503):
+    if wants_json() or request.endpoint in JSON_DB_ENDPOINTS or request.path.startswith("/cashfree/"):
+        return jsonify({
+            "ok": False,
+            "error": "database_unavailable",
+            "message": DB_UNAVAILABLE_MESSAGE,
+        }), status_code
+    return render_template("errors/503.html", message=DB_UNAVAILABLE_MESSAGE), status_code
+
+
+@app.before_request
+def guard_database_routes():
+    endpoint = request.endpoint
+    if not endpoint or endpoint in PUBLIC_NON_DB_ENDPOINTS:
+        return None
+
+    if is_db_available(app, check_connection=False):
+        return None
+
+    if request.method == "GET" and endpoint in AUTH_FORM_GET_ENDPOINTS:
+        flash(DB_UNAVAILABLE_MESSAGE, "warning")
+        return None
+
+    if request.method == "POST" and endpoint in {"customer_login", "customer_signup"}:
+        flash(DB_UNAVAILABLE_MESSAGE, "warning")
+        active_tab = "signup" if endpoint == "customer_signup" else "signin"
+        return render_template(
+            "login.html",
+            active_tab=active_tab,
+            identifier=(request.form.get("identifier") or "").strip(),
+            full_name=(request.form.get("full_name") or "").strip(),
+            email=(request.form.get("email") or "").strip().lower(),
+            phone=(request.form.get("phone") or "").strip(),
+        ), 503
+
+    if request.method == "POST" and endpoint in {
+        "admin_auth.login",
+        "admin_auth.forgot_password",
+        "admin_auth.reset_password",
+    }:
+        flash(DB_UNAVAILABLE_MESSAGE, "warning")
+        return redirect(url_for(endpoint))
+
+    return db_unavailable_response(503)
+
+
 @app.after_request
 def add_cache_headers(response):
     if request.path.startswith("/static/"):
@@ -1116,26 +1206,31 @@ def sitemap():
         '  </url>',
     ]
 
-    try:
-        active_products = (
-            customer_product_queryset()
-            .order_by(Product.updated_at.desc(), Product.id.desc())
-            .all()
-        )
-        for product in active_products:
-            if product and product.slug:
-                lastmod_dt = product.updated_at or product.created_at
-                lastmod_str = lastmod_dt.strftime("%Y-%m-%d") if lastmod_dt else datetime.utcnow().strftime("%Y-%m-%d")
-                xml_lines.extend([
-                    '  <url>',
-                    f'    <loc>{base_url}/products/{product.slug}</loc>',
-                    f'    <lastmod>{lastmod_str}</lastmod>',
-                    '    <changefreq>weekly</changefreq>',
-                    '    <priority>0.8</priority>',
-                    '  </url>',
-                ])
-    except Exception as e:
-        app.logger.error("Error building dynamic sitemap: %s", e)
+    if is_db_available(app, check_connection=False):
+        try:
+            active_products = (
+                customer_product_queryset()
+                .order_by(Product.updated_at.desc(), Product.id.desc())
+                .all()
+            )
+            for product in active_products:
+                if product and product.slug:
+                    lastmod_dt = product.updated_at or product.created_at
+                    lastmod_str = lastmod_dt.strftime("%Y-%m-%d") if lastmod_dt else datetime.utcnow().strftime("%Y-%m-%d")
+                    xml_lines.extend([
+                        '  <url>',
+                        f'    <loc>{base_url}/products/{product.slug}</loc>',
+                        f'    <lastmod>{lastmod_str}</lastmod>',
+                        '    <changefreq>weekly</changefreq>',
+                        '    <priority>0.8</priority>',
+                        '  </url>',
+                    ])
+        except SQLAlchemyError as e:
+            mark_db_unavailable(app)
+            safe_rollback(app)
+            app.logger.warning("Database unavailable while building dynamic sitemap: %s", e)
+        except Exception as e:
+            app.logger.error("Error building dynamic sitemap: %s", e)
 
     xml_lines.append('</urlset>')
     return Response("\n".join(xml_lines), mimetype="application/xml; charset=utf-8")
@@ -1316,9 +1411,16 @@ def customer_signup():
             flash("Account created successfully! Please sign in using your account credentials.", "success")
             return redirect(url_for("customer_login", tab="signin", identifier=email))
 
-        except Exception as e:
-            db.session.rollback()
+        except SQLAlchemyError as e:
+            mark_db_unavailable(app)
+            safe_rollback(app)
             logging.exception("Signup database error for email %s: %s", email, e)
+            flash(DB_UNAVAILABLE_MESSAGE, "warning")
+            return render_template("login.html", active_tab="signup", full_name=full_name, email=email, phone=phone), 503
+
+        except Exception as e:
+            safe_rollback(app)
+            logging.exception("Signup error for email %s: %s", email, e)
             flash("Unable to create account right now. Please check your details and try again.", "danger")
             return render_template("login.html", active_tab="signup", full_name=full_name, email=email, phone=phone)
 
@@ -1340,22 +1442,32 @@ def home():
     search = (request.args.get("q") or "").strip()
     category_id = parse_int(request.args.get("category"))
     brand_id = parse_int(request.args.get("brand"))
-    products = customer_product_queryset().filter(Product.is_trending.is_(True))
-    if search:
-        term = f"%{search}%"
-        products = products.filter(or_(Product.name.ilike(term), Product.sku.ilike(term)))
-    if category_id:
-        products = products.filter(Product.category_id == category_id)
-    if brand_id:
-        products = products.filter(Product.brand_id == brand_id)
+    trending_products = []
+    brands = []
 
-    trending_products = products.order_by(Product.created_at.desc()).limit(8).all()
-    brands = (
-        Brand.query.options(selectinload(Brand.products))
-        .filter_by(is_active=True)
-        .order_by(Brand.name)
-        .all()
-    )
+    if is_db_available(app, check_connection=False):
+        try:
+            products = customer_product_queryset().filter(Product.is_trending.is_(True))
+            if search:
+                term = f"%{search}%"
+                products = products.filter(or_(Product.name.ilike(term), Product.sku.ilike(term)))
+            if category_id:
+                products = products.filter(Product.category_id == category_id)
+            if brand_id:
+                products = products.filter(Product.brand_id == brand_id)
+
+            trending_products = products.order_by(Product.created_at.desc()).limit(8).all()
+            brands = (
+                Brand.query.options(selectinload(Brand.products))
+                .filter_by(is_active=True)
+                .order_by(Brand.name)
+                .all()
+            )
+        except SQLAlchemyError as e:
+            mark_db_unavailable(app)
+            safe_rollback(app)
+            app.logger.warning("Database unavailable while loading homepage catalog: %s", e)
+
     return render_template(
         "user/home.html",
         trending_products=trending_products,
@@ -3006,9 +3118,17 @@ def page_not_found(error):
     return render_template("errors/404.html"), 404
 
 
+@app.errorhandler(SQLAlchemyError)
+def database_error(error):
+    mark_db_unavailable(app)
+    safe_rollback(app)
+    app.logger.exception("Database error encountered: %s", error)
+    return db_unavailable_response(503)
+
+
 @app.errorhandler(500)
 def internal_server_error(error):
-    db.session.rollback()
+    safe_rollback(app)
     return render_template("errors/500.html"), 500
 
 
@@ -3021,16 +3141,20 @@ def internal_server_error(error):
 def health():
     return {
         "status": "running",
-        "database": "connected",
+        "database": get_db_status(app),
     }, 200
 
 
 # =====================================================
-# Database Check & Schema Auto-Migration
+# Database Check & Schema Auto-Migration (Manual Only)
 # =====================================================
 
 
 def check_database():
+    if not is_db_configured(app):
+        logging.warning("Database check skipped: DATABASE_URL is not configured.")
+        return False
+
     with app.app_context():
         try:
             # 1. Run Flask-Migrate upgrade to sync Alembic migrations
@@ -3056,13 +3180,18 @@ def check_database():
                 logging.warning("Initial admin bootstrap skipped because no admin secret is configured.")
             else:
                 logging.info("Initial admin bootstrap completed: %s.", admin_bootstrap_result)
+            return True
         except Exception as e:
+            mark_db_unavailable(app)
             logging.exception("Database migration/verification failed: %s", e)
-            raise
+            return False
 
 
-# Run database verification on module import (required for WSGI/Gunicorn in production)
-check_database()
+# Mandatory database initialization removed from startup so the app can run
+# without PostgreSQL. To reconnect later, set DATABASE_URL and run:
+#   flask db upgrade
+#   python create_admin.py
+# (or call check_database() manually).
 
 
 # =====================================================
